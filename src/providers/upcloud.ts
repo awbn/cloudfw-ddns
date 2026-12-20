@@ -57,6 +57,8 @@ interface ResolvedServer {
 interface PlannedUpdate {
   server: ResolvedServer;
   rules: UpCloudFirewallRule[];
+  /** How many rules carry the tag, and so were rewritten. */
+  matched: number;
 }
 
 function ucFetch(url: string, token: string, options: RequestInit = {}): Promise<Response> {
@@ -140,7 +142,9 @@ function rulesUrl(uuid: string): string {
 }
 
 // Fetches a server's rule chain and rewrites the tagged rules in memory,
-// without writing anything back.
+// without writing anything back. A server with no tagged rule is the caller's
+// to judge (`matched` is 0): an error for a server named directly, skipped for
+// one a label selector matched.
 async function planServerUpdate(
   token: string,
   server: ResolvedServer,
@@ -172,12 +176,11 @@ async function planServerUpdate(
     return rule;
   });
 
-  if (matched === 0) {
-    throw new UpdateError(`No inbound IPv4 rules tagged #${tag} on server: ${server.name}`);
+  if (matched > 0) {
+    console.log(`Tag "#${tag}" matched ${matched} inbound IPv4 rule(s) on server ${server.uuid}`);
   }
-  console.log(`Tag "#${tag}" matched ${matched} inbound IPv4 rule(s) on server ${server.uuid}`);
 
-  return { server, rules: updatedRules };
+  return { server, rules: updatedRules, matched };
 }
 
 async function applyServerUpdate(token: string, { server, rules }: PlannedUpdate): Promise<void> {
@@ -199,12 +202,28 @@ export class UpCloudProvider implements FirewallProvider {
     const target = parseTarget(firewallNameOrId);
     const servers = await resolveServers(token, target);
 
-    // Plan every server before writing to any of them, so a misconfigured
-    // server (e.g. labelled but missing the tag) fails the request without
-    // leaving the group half-updated.
-    const plans: PlannedUpdate[] = [];
+    // Plan every server before writing to any of them, so a server that cannot
+    // be read fails the request without leaving the group half-updated.
+    const planned: PlannedUpdate[] = [];
     for (const server of servers) {
-      plans.push(await planServerUpdate(token, server, target.tag, ip));
+      planned.push(await planServerUpdate(token, server, target.tag, ip));
+    }
+
+    // A label selects the servers to consider, and the tag the rules to update
+    // on them: a matched server without a rule for this tag (one site's rule but
+    // not another's) is skipped. A server named directly must carry the tag, and
+    // so must at least one matched server, so a mistyped tag never "succeeds".
+    const plans = planned.filter(({ matched }) => matched > 0);
+    const skipped = planned.filter(({ matched }) => matched === 0).map(({ server }) => server.name);
+    if (plans.length === 0) {
+      const where =
+        target.kind === "labels"
+          ? `any server labelled ${target.selectors.join(",")}`
+          : `server: ${servers[0].name}`;
+      throw new UpdateError(`No inbound IPv4 rules tagged #${target.tag} on ${where}`);
+    }
+    if (skipped.length > 0) {
+      console.log(`Skipped ${skipped.length} server(s) with no rules tagged #${target.tag}: ${skipped.join(", ")}`);
     }
 
     await updateEach(

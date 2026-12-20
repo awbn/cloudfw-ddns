@@ -96,10 +96,12 @@ describe("UpCloudProvider", () => {
       { status: 204 },
     ]);
 
-    // Neither rule carries #ddns, so there is nothing to update.
-    await expect(provider.updateFirewall("ucat_token", UUID, "1.2.3.4")).rejects.toThrow(
-      UpdateError
-    );
+    // Neither rule carries #ddns, so there is nothing to update: a server named
+    // directly must carry the tag, unlike one a label selector matched.
+    const err = await provider.updateFirewall("ucat_token", UUID, "1.2.3.4").catch((e) => e);
+    expect(err).toBeInstanceOf(UpdateError);
+    expect(err.message).toBe(`No inbound IPv4 rules tagged #ddns on server: ${UUID}`);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("does not match a hashtag that is only a prefix (#ddns != #ddnsbackup)", async () => {
@@ -280,19 +282,61 @@ describe("UpCloudProvider", () => {
       expect(fetch).toHaveBeenCalledTimes(1);
     });
 
-    it("writes nothing when any matched server lacks a tagged rule", async () => {
+    it("skips a matched server with no rule for the tag, and updates the rest", async () => {
+      // box-a has only the home site's rule; box-b has both. The office's
+      // update (#ddns-office) skips box-a and writes box-b alone.
+      mockFetch([
+        { status: 200, body: serverList(boxA, boxB) },
+        { status: 200, body: rules(sshRule({ comment: "SSH from home #ddns-home" })) },
+        {
+          status: 200,
+          body: rules(
+            sshRule({ comment: "SSH from home #ddns-home" }),
+            sshRule({ comment: "SSH from office #ddns-office" })
+          ),
+        },
+        { status: 204 },
+      ]);
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+      await provider.updateFirewall("ucat_token", "l:ddns#ddns-office", "1.2.3.4");
+
+      const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
+      expect(calls).toHaveLength(4);
+      expect(calls[3][0]).toBe(`https://api.upcloud.com/1.3/server/${UUID2}/firewall_rule`);
+      expect(calls[3][1].method).toBe("PUT");
+      const put = putRulesOf(calls, 3);
+      expect(put[0].source_address_start).toBe("9.9.9.9");
+      expect(put[1].source_address_start).toBe("1.2.3.4");
+      expect(log.mock.calls.flat().join(" ")).toContain("Skipped 1 server(s) with no rules tagged #ddns-office: box-a");
+    });
+
+    it("writes nothing when no matched server has a rule for the tag", async () => {
       mockFetch([
         { status: 200, body: serverList(boxA, boxB) },
         { status: 200, body: rules(sshRule()) },
         { status: 200, body: rules(publicRule()) },
       ]);
 
-      await expect(provider.updateFirewall("ucat_token", "l:env=prod", "1.2.3.4")).rejects.toThrow(
-        /No inbound IPv4 rules tagged #ddns on server: box-b/
+      await expect(provider.updateFirewall("ucat_token", "l:env=prod#ddns-typo", "1.2.3.4")).rejects.toThrow(
+        /No inbound IPv4 rules tagged #ddns-typo on any server labelled env=prod/
       );
 
       const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
       expect(calls).toHaveLength(3);
+      expect(calls.some((c: any[]) => c[1]?.method === "PUT")).toBe(false);
+    });
+
+    it("writes nothing when a matched server cannot be read", async () => {
+      mockFetch([
+        { status: 200, body: serverList(boxA, boxB) },
+        { status: 200, body: rules(sshRule()) },
+        { status: 500, body: "boom" },
+      ]);
+
+      await expect(provider.updateFirewall("ucat_token", "l:env=prod", "1.2.3.4")).rejects.toThrow(ProviderError);
+
+      const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
       expect(calls.some((c: any[]) => c[1]?.method === "PUT")).toBe(false);
     });
 
