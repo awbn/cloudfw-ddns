@@ -5,8 +5,8 @@ import { UpCloudProvider } from "./upcloud";
 
 /**
  * The single source of truth for supported providers. Add a new provider by
- * appending one entry here; the lookup table and the list of valid names are
- * derived from it automatically.
+ * appending one entry here; the lookup table is derived from it
+ * automatically.
  */
 const registrations: ProviderRegistration[] = [
   { name: "digitalocean", aliases: ["do"], provider: new DigitalOceanProvider() },
@@ -14,17 +14,18 @@ const registrations: ProviderRegistration[] = [
   { name: "upcloud", aliases: ["uc"], provider: new UpCloudProvider() },
 ];
 
-const byName = new Map<string, FirewallProvider>();
-for (const { name, aliases, provider } of registrations) {
-  for (const key of [name, ...aliases]) {
-    byName.set(key.toLowerCase(), provider);
+const byName = new Map<string, ProviderRegistration>();
+for (const registration of registrations) {
+  for (const key of [registration.name, ...registration.aliases]) {
+    byName.set(key.toLowerCase(), registration);
   }
 }
 
 export function getProvider(name: string): FirewallProvider | undefined {
-  return byName.get(name.toLowerCase());
+  return byName.get(name.toLowerCase())?.provider;
 }
 
-export function getValidProviderNames(): string[] {
-  return registrations.flatMap(({ name, aliases }) => [name, ...aliases]);
+/** A provider's own name for any of its names or aliases ("do" → "digitalocean"). */
+export function getCanonicalProviderName(name: string): string | undefined {
+  return byName.get(name.toLowerCase())?.name;
 }

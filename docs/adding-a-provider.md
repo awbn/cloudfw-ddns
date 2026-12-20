@@ -118,8 +118,10 @@ export class ExampleProvider implements FirewallProvider {
 ## Step 2 — Register it
 
 Add one entry to the `registrations` array in `src/providers/registry.ts`. The
-lookup table and the list of valid provider names are derived from it
-automatically — nothing else needs to change.
+lookup table is derived from it automatically — nothing else in the code needs
+to change. List the new name and aliases in the README, which is where users
+find the supported providers, in both places it names them: "Supported
+Providers" and the `Username` row of the request table.
 
 ```ts
 { name: "example", aliases: ["ex"], provider: new ExampleProvider() },
