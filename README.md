@@ -60,7 +60,7 @@ For **UpCloud**, firewall rules live on a server, so `hostname` identifies the s
 
 ### UpCloud Rule Tags
 
-An UpCloud server has a single firewall — one flat chain of rules — with no separate firewall object to scope a DDNS update to. To avoid rewriting rules that serve public traffic (e.g. HTTPS from `0.0.0.0/0`), the worker only updates inbound IPv4 rules whose **comment** contains the hashtag `#ddns`. Everything else — untagged rules, outbound rules, and IPv6 rules — is left untouched. If no rule carries the tag, the request fails with a 400 rather than changing anything.
+An UpCloud server has a single firewall — one flat chain of rules — with no separate firewall object to scope a DDNS update to. To avoid rewriting rules that serve public traffic (e.g. HTTPS from `0.0.0.0/0`), the worker only updates inbound IPv4 rules whose **comment** contains the hashtag `#ddns`. Everything else — untagged rules, outbound rules, and IPv6 rules — is left untouched. If a server named directly has no rule with the tag, the request fails with a 400 rather than changing anything (for a label selector, see below).
 
 Tag the rule(s) you want DDNS-managed by adding `#ddns` anywhere in the rule's comment (e.g. `SSH from home #ddns`).
 
@@ -93,10 +93,18 @@ curl "https://your-worker.workers.dev/update?hostname=label:env=prod,role=bastio
   -u "uc:ucat_your_api_token"
 ```
 
-Every matched server must carry at least one rule with the tag. The worker fetches all matched servers' rules first, and if any of them has no tagged inbound IPv4 rule, the request fails with a 400 **before any server is changed**.
+The label picks the servers to consider and the tag picks the rules to update on them, so a matched server with no rule for the tag is skipped (and logged). That lets several sites share one label, each with a tag of its own: label every DDNS-managed server `ddns`, tag the rules for your home `#ddns-home` and those for your office `#ddns-office`, and a server with only a home rule is simply left out of the office's updates. Use this to, e.g., allow only inbound connections to port `22` from your home and office sites.
+
+```bash
+# The home site's client: every server labelled ddns, rules tagged #ddns-home
+curl "https://your-worker.workers.dev/update?hostname=l:ddns%23ddns-home&myip=1.2.3.4" \
+  -u "uc:ucat_your_api_token"
+```
+
+At least one matched server must carry the tag, or the request fails with a 400, so a mistyped tag never passes as an update that changed nothing. The worker reads every matched server's rules before writing any, so a server it can't read also fails the request **before any server is changed**.
 
 > [!NOTE]
-> Each matched server costs two API subrequests (read and write the rule chain), plus one to list servers. Cloudflare's free plan allows 50 subrequests per request, so a single update can cover roughly 24 servers there.
+> Each matched server costs one API subrequest to read its rule chain and, if it has a tagged rule, one to write it, plus one to list servers. Cloudflare's free plan allows 50 subrequests per request, so a single update can cover roughly 24 servers there, more when some are skipped.
 
 ### Hetzner Label Selector
 
