@@ -1,6 +1,9 @@
 import { validateIPv4 } from "./validation";
-import { getProvider, getValidProviderNames } from "./providers/registry";
+import { getCanonicalProviderName, getProvider } from "./providers/registry";
 import { AuthError, UpdateError } from "./providers/types";
+import { HeartbeatEnv, Outcome, heartbeatUrl, sendHeartbeat, targetKey } from "./heartbeat";
+
+export type Env = HeartbeatEnv;
 
 function parseBasicAuth(header: string | null): { username: string; password: string } | null {
   if (!header || !header.startsWith("Basic ")) {
@@ -25,7 +28,7 @@ function parseBasicAuth(header: string | null): { username: string; password: st
 }
 
 export default {
-  async fetch(request: Request): Promise<Response> {
+  async fetch(request: Request, env: Env = {}, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     // Drop requests not targeting the /update path to reduce logging noise
@@ -54,12 +57,13 @@ export default {
     const providerName = auth!.username;
     const token = auth!.password;
 
-    // Validate provider
+    // Validate provider. The response names neither the provider sent nor the
+    // valid ones: the README lists them, and a caller probing the worker learns
+    // nothing it could use to reach a provider's API.
     const provider = getProvider(providerName);
     if (!provider) {
-      const valid = getValidProviderNames().join(", ");
       console.log(`[${callerIp}] Invalid provider: ${providerName}`);
-      return new Response(`Invalid provider: ${providerName}. Valid providers: ${valid}`, { status: 400 });
+      return new Response("Invalid provider", { status: 400 });
     }
 
     // Validate IP
@@ -69,23 +73,47 @@ export default {
       return new Response(ipResult.error!, { status: 400 });
     }
 
-    // Update firewall
+    // Update firewall. Named by the provider's own name, as its key in
+    // HEARTBEAT_TARGETS is, whichever alias the client sent.
+    const canonicalName = getCanonicalProviderName(providerName)!;
+    const target = `${canonicalName} firewall "${hostname}" with IP ${ip}`;
+    let response: Response;
+    let error: string | undefined;
+    // A refused token is reported only for a listed target (src/heartbeat.ts),
+    // as anyone can send one.
+    let outcome: Outcome = "success";
     try {
-      console.log(`[${callerIp}] Updating ${providerName} firewall "${hostname}" with IP ${ip}`);
+      console.log(`[${callerIp}] Updating ${target}`);
       await provider.updateFirewall(token, hostname!, ip!);
-      console.log(`[${callerIp}] Successfully updated ${providerName} firewall "${hostname}"`);
-      return new Response("success", { status: 200 });
+      console.log(`[${callerIp}] Successfully updated ${canonicalName} firewall "${hostname}"`);
+      response = new Response("success", { status: 200 });
     } catch (err) {
+      error = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      outcome = err instanceof AuthError ? "refused" : "failure";
       if (err instanceof AuthError) {
-        console.log(`[${callerIp}] Auth failure for ${providerName}: ${err.message}`);
-        return new Response("unauthorized", { status: 401 });
+        console.log(`[${callerIp}] Auth failure for ${canonicalName}: ${err.message}`);
+        response = new Response("unauthorized", { status: 401 });
+      } else if (err instanceof UpdateError) {
+        console.log(`[${callerIp}] Update error for ${canonicalName}: ${err.message}`);
+        response = new Response("Failed to update firewall", { status: 400 });
+      } else {
+        console.error(`[${callerIp}] Provider error for ${canonicalName}:`, err);
+        response = new Response("Internal server error", { status: 500 });
       }
-      if (err instanceof UpdateError) {
-        console.log(`[${callerIp}] Update error for ${providerName}: ${err.message}`);
-        return new Response("Failed to update firewall", { status: 400 });
-      }
-      console.error(`[${callerIp}] Provider error for ${providerName}:`, err);
-      return new Response("Internal server error", { status: 500 });
     }
+
+    const pingUrl = heartbeatUrl(env, targetKey(canonicalName, hostname!), outcome);
+    if (pingUrl) {
+      const summary = error ? `Failed to update ${target}\n${error}` : `Updated ${target}`;
+      const ping = sendHeartbeat(pingUrl, summary);
+      // Ping in the background so a slow monitor never delays the DDNS client.
+      if (ctx) {
+        ctx.waitUntil(ping);
+      } else {
+        await ping;
+      }
+    }
+
+    return response;
   },
 };

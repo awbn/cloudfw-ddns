@@ -153,6 +153,67 @@ password='your_hetzner_api_token'
 my-firewall
 ```
 
+## Monitoring
+
+The worker catches provider errors and returns them as HTTP responses, so Cloudflare's built-in Workers error metrics won't flag a failed update. To get alerted, point the worker at any push/heartbeat monitor — [Healthchecks.io](https://healthchecks.io), an [Uptime Kuma](https://github.com/louislam/uptime-kuma) push monitor, or anything else that accepts an HTTP `POST`.
+
+Three optional Worker secrets configure it. Set any combination of them; with none set, the worker pings nothing.
+
+| Secret | What it holds |
+|--------|---------------|
+| `HEARTBEAT_URL` | The URL to ping when an update succeeds |
+| `HEARTBEAT_FAIL_URL` | The URL to ping when an update fails |
+| `HEARTBEAT_TARGETS` | Per-client URLs, for clients that need a monitor of their own (see [One monitor per client](#one-monitor-per-client)) |
+
+```bash
+npx wrangler secret put HEARTBEAT_URL
+npx wrangler secret put HEARTBEAT_FAIL_URL
+npx wrangler secret put HEARTBEAT_TARGETS   # optional; paste the JSON on one line
+```
+
+### Which URL is pinged
+
+Each update is matched against `HEARTBEAT_TARGETS` first. A client listed there uses only its own entry; every other client uses `HEARTBEAT_URL` and `HEARTBEAT_FAIL_URL`. The two kinds work side by side, so you can list the clients you want watched separately and leave the rest on the shared pair.
+
+| The update… | Client listed in `HEARTBEAT_TARGETS` | Any other client |
+|-------------|--------------------------------------|------------------|
+| succeeds | its `url` | `HEARTBEAT_URL` |
+| fails (firewall not found, provider error) | its `fail_url` | `HEARTBEAT_FAIL_URL` |
+| is refused by the provider (a bad, expired or revoked token) | its `fail_url` | nothing |
+| is rejected before reaching a provider (wrong path, missing fields, unknown provider, invalid IP) | nothing | nothing |
+
+A URL that isn't set sends nothing for that outcome. A listed client never falls back to the shared pair: if its entry has no `fail_url`, its failures send nothing.
+
+**Why a refused token is only reported for listed clients:** anyone can send a wrong token, so reporting every refusal would let any caller mark your monitor down. A listed client is reported because a caller would also need its exact provider and hostname. For other clients, a token that expires or is revoked shows only as the success ping going overdue (see the tip below).
+
+Each URL is requested verbatim with `POST`; the worker never rewrites it. The request body carries a short summary — provider, hostname, IP, and the error, never the token — cut to 1,000 characters. Some services show it (Healthchecks.io lists it in the check's event log); others ignore it.
+
+| Service | Success URL | Failure URL |
+|---------|-------------|-------------|
+| Healthchecks.io | `https://hc-ping.com/<uuid>` | `https://hc-ping.com/<uuid>/fail` |
+| Uptime Kuma 2.0+ (push monitor) | `https://<kuma-host>/api/push/<token>?status=up&msg=OK` | `https://<kuma-host>/api/push/<token>?status=down&msg=update+failed` |
+
+Uptime Kuma 1.x accepts only `GET` on its push URLs, so the worker's `POST` fails there (the worker logs `Heartbeat ping failed: 404`); use Kuma 2.0 or later.
+
+### One monitor per client
+
+With several DDNS clients — two sites, or one site updating firewalls at several providers — the shared pair mixes them: one client's failure is followed by another's success, and a client that stops updating is hidden by the others. `HEARTBEAT_TARGETS` gives a client its own monitor. It's a JSON object, each key `<provider>:<hostname>`:
+
+- `<provider>` is the provider's full name — `digitalocean`, `hetzner` or `upcloud` — even when the client sends an alias (`do`, `hz`, `uc`).
+- `<hostname>` is the `hostname` exactly as the client sends it: a firewall name, an ID, or a label selector.
+
+```json
+{
+  "upcloud:l:site=home": { "url": "https://hc-ping.com/<uuid-a>", "fail_url": "https://hc-ping.com/<uuid-a>/fail" },
+  "hetzner:office-firewall": { "url": "https://hc-ping.com/<uuid-b>", "fail_url": "https://hc-ping.com/<uuid-b>/fail" }
+}
+```
+
+If the value isn't valid JSON of that shape, the worker logs an error (never the value, which holds your monitors' URLs) and treats every client as unlisted. Worker secrets are text of up to 5 KB, which is room for about two dozen clients.
+
+> [!TIP]
+> To also be alerted when updates **stop arriving** (router offline, DDNS client misconfigured, token expired), have your client send a periodic update even when the IP hasn't changed — e.g. inadyn's `forced-update` or ddclient's `max-interval` — and set the monitor's expected interval a little longer than that.
+
 ## API Responses
 
 | Status | Body | Meaning |

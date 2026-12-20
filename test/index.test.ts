@@ -68,10 +68,8 @@ describe("Worker handler", () => {
       )
     );
     expect(resp.status).toBe(400);
-    const body = await resp.text();
-    expect(body).toContain("Invalid provider");
-    expect(body).toContain("digitalocean");
-    expect(body).toContain("hetzner");
+    // Neither the provider sent nor the valid ones: nothing for a prober to use.
+    expect(await resp.text()).toBe("Invalid provider");
   });
 
   it("returns 400 with malformed base64 auth", async () => {
